@@ -14,12 +14,12 @@
 
 - **Multi-Project Auto-Discovery:** Scans one or more configured project folders for `*.uproject` files, automatically reading thumbnails (`<Project>.png` / `Saved/AutoScreenshot.png`), engine versions, C++ vs Blueprint status, and `Source\*Editor.Target.cs` targets (including custom targets such as `LyraEditor`).
 - **Multi-Drive Engine Detection:** Automatically detects installed Unreal Engine builds across Windows Registry, Epic Games Launcher (`LauncherInstalled.dat`), and common install paths on `C:`–`G:`, plus custom/source engine builds.
-- **Smart Build & Run (1-Click):** Compares C++ source/plugin timestamps against `Binaries\Win64\*.dll`. Launches `UnrealEditor.exe` immediately when binaries are up-to-date (or for Blueprint-only projects), and runs an incremental UBT build first only when C++ files changed.
+- **Smart Build & Run (1-Click):** Checks root `Source/` and all enabled C++ plugins recursively at any nesting depth (including `Plugins/GameFeatures/*`), validates per-plugin `Binaries/Win64` DLLs, Engine `BuildId` compatibility, and Live Coding patch DLLs. Launches `UnrealEditor.exe` immediately when binaries are up-to-date (or for Blueprint-only projects), and runs an incremental UBT build first whenever C++ or plugin code changed.
 - **Per-Project Running Editor Guard:** Detects whether `UnrealEditor.exe` is running *for that specific `.uproject`*, displays a live **Running** badge with a **Close Editor** button, and prompts cleanly before C++ rebuilds so DLLs aren't locked.
 - **Full Developer Action Set:**
   - **Build & Run** / **Launch Only**
   - **Build Editor** (incremental UBT compile)
-  - **Clean Rebuild** (clears project & plugin `Binaries`/`Intermediate`, regenerates `.sln`, full compile)
+  - **Clean Rebuild** (recursively clears project & source-compiled plugin `Binaries`/`Intermediate` while preserving precompiled `bUsePrecompiled` plugins, regenerates `.sln`, full compile)
   - **Regen `.sln`** & **Open in IDE**
   - **Package Win64** (`RunUAT BuildCookRun`)
   - **Open Folder** & **Latest Log** (`Saved/Logs/<Project>.log`)

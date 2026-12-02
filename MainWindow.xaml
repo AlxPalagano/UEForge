@@ -295,7 +295,7 @@
                         </Border>
 
                         <!-- Primary CTA: Smart Build & Run -->
-                        <Button x:Name="PrimaryRunBtn" Style="{StaticResource PrimaryButton}" Height="46" Margin="0,0,0,12"
+                        <Button x:Name="PrimaryRunBtn" Style="{StaticResource PrimaryButton}" MinHeight="54" Padding="14,7" Margin="0,0,0,12"
                                 Click="SmartBuildAndRun_Click">
                             <StackPanel HorizontalAlignment="Center">
                                 <TextBlock x:Name="PrimaryRunTitle" Text="&#x25B6;  Build &amp; Run" FontSize="14" FontWeight="Bold" HorizontalAlignment="Center" />

@@ -27,6 +27,10 @@ public partial class MainWindow : Window
     private UnrealProject? _selectedProject;
     private bool _suppressEngineCombo;
     private bool _isConsoleExpanded;
+    private bool _isPolling;
+    private string? _engineComboProjectPath;
+    private string? _engineComboOverrideRoot;
+    private int _enginesGeneration;
 
     private static readonly SolidColorBrush BrushInfo = new(Color.FromRgb(203, 213, 225));
     private static readonly SolidColorBrush BrushProgress = new(Color.FromRgb(56, 189, 248));
@@ -75,8 +79,11 @@ public partial class MainWindow : Window
 
         Closing += (_, _) =>
         {
-            _settings.WindowWidth = Width;
-            _settings.WindowHeight = Height;
+            var bounds = WindowState == WindowState.Normal
+                ? new Rect(Left, Top, Width, Height)
+                : RestoreBounds;
+            _settings.WindowWidth = bounds.Width;
+            _settings.WindowHeight = bounds.Height;
             _settings.Save();
             if (_buildService.IsBusy) _buildService.CancelActiveTask();
         };
@@ -94,6 +101,8 @@ public partial class MainWindow : Window
         });
 
         _engines = engines;
+        _enginesGeneration++;
+        _engineComboProjectPath = null;
         _allProjects = projects;
 
         await ProjectDiscoveryService.RefreshRunningEditorsAsync(_allProjects);
@@ -114,12 +123,32 @@ public partial class MainWindow : Window
 
     private async Task PollRunningEditorsAsync()
     {
-        if (_allProjects.Count == 0) return;
-        await ProjectDiscoveryService.RefreshRunningEditorsAsync(_allProjects);
-        if (_selectedProject is not null)
+        if (_isPolling || _allProjects.Count == 0 || _buildService.IsBusy) return;
+        _isPolling = true;
+        try
         {
-            ProjectDiscoveryService.RefreshBuildStatus(_selectedProject);
-            UpdateInspectorUI();
+            var prevRunning = _allProjects.Select(p => p.IsEditorRunning).ToArray();
+            await ProjectDiscoveryService.RefreshRunningEditorsAsync(_allProjects);
+            if (FilterRunning?.IsChecked == true &&
+                _allProjects.Select(p => p.IsEditorRunning).SequenceEqual(prevRunning) == false)
+            {
+                ApplyFilterAndSort();
+            }
+
+            var selected = _selectedProject;
+            if (selected is not null)
+            {
+                var status = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(selected));
+                ProjectDiscoveryService.ApplyBuildStatus(selected, status);
+                if (ReferenceEquals(_selectedProject, selected))
+                {
+                    UpdateInspectorUI();
+                }
+            }
+        }
+        finally
+        {
+            _isPolling = false;
         }
     }
 
@@ -168,10 +197,20 @@ public partial class MainWindow : Window
         {
             _settings.LastSelectedProjectPath = project.UProjectPath;
             _settings.Save();
-            ProjectDiscoveryService.RefreshBuildStatus(project);
+            _ = RefreshProjectStatusAsync(project);
         }
         UpdateInspectorUI();
         UpdateCardSelectionVisuals();
+    }
+
+    private async Task RefreshProjectStatusAsync(UnrealProject project)
+    {
+        var status = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
+        ProjectDiscoveryService.ApplyBuildStatus(project, status);
+        if (ReferenceEquals(_selectedProject, project))
+        {
+            UpdateInspectorUI();
+        }
     }
 
     private void UpdateCardSelectionVisuals()
@@ -251,28 +290,40 @@ public partial class MainWindow : Window
         BtnOpenIde.IsEnabled = !busy && p.IsCpp;
         BtnPackage.IsEnabled = !busy && hasEngine;
 
-        // Populate engine override dropdown
-        _suppressEngineCombo = true;
-        EngineOverrideCombo.Items.Clear();
-        var autoMatch = EngineDiscoveryService.MatchEngine(p.EngineAssociation, null, _engines);
-        var autoLabel = autoMatch is not null
-            ? $"Auto ({autoMatch.DisplayName} \u2014 from .uproject)"
-            : $"Auto (UE {p.EngineAssociation} \u2014 not found)";
-        EngineOverrideCombo.Items.Add(new ComboBoxItem { Content = autoLabel, Tag = "" });
+        // Populate engine override dropdown only when project, override, or discovered engines changed
+        // (prevents closing an open dropdown every 4 seconds on poll tick)
+        bool needsComboRebuild =
+            !string.Equals(_engineComboProjectPath, p.UProjectPath, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(_engineComboOverrideRoot, p.EngineOverrideRoot, StringComparison.OrdinalIgnoreCase) ||
+            EngineOverrideCombo.Tag is not int gen || gen != _enginesGeneration;
 
-        int selectedIdx = 0;
-        for (int i = 0; i < _engines.Count; i++)
+        if (needsComboRebuild && !EngineOverrideCombo.IsDropDownOpen)
         {
-            var eng = _engines[i];
-            EngineOverrideCombo.Items.Add(new ComboBoxItem { Content = $"{eng.DisplayName}  ({eng.RootPath})", Tag = eng.RootPath });
-            if (!string.IsNullOrEmpty(p.EngineOverrideRoot) &&
-                p.EngineOverrideRoot.Equals(eng.RootPath, StringComparison.OrdinalIgnoreCase))
+            _suppressEngineCombo = true;
+            EngineOverrideCombo.Items.Clear();
+            var autoMatch = EngineDiscoveryService.MatchEngine(p.EngineAssociation, null, _engines);
+            var autoLabel = autoMatch is not null
+                ? $"Auto ({autoMatch.DisplayName} \u2014 from .uproject)"
+                : $"Auto (UE {p.EngineAssociation} \u2014 not found)";
+            EngineOverrideCombo.Items.Add(new ComboBoxItem { Content = autoLabel, Tag = "" });
+
+            int selectedIdx = 0;
+            for (int i = 0; i < _engines.Count; i++)
             {
-                selectedIdx = i + 1;
+                var eng = _engines[i];
+                EngineOverrideCombo.Items.Add(new ComboBoxItem { Content = $"{eng.DisplayName}  ({eng.RootPath})", Tag = eng.RootPath });
+                if (!string.IsNullOrEmpty(p.EngineOverrideRoot) &&
+                    p.EngineOverrideRoot.Equals(eng.RootPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    selectedIdx = i + 1;
+                }
             }
+            EngineOverrideCombo.SelectedIndex = selectedIdx;
+            EngineOverrideCombo.Tag = _enginesGeneration;
+            _engineComboProjectPath = p.UProjectPath;
+            _engineComboOverrideRoot = p.EngineOverrideRoot;
+            _suppressEngineCombo = false;
         }
-        EngineOverrideCombo.SelectedIndex = selectedIdx;
-        _suppressEngineCombo = false;
 
         // Metadata
         MetaType.Text = p.IsCpp ? "C++ & Blueprints" : "Blueprint Only";
@@ -354,7 +405,11 @@ public partial class MainWindow : Window
             CancelBuildBtn.Visibility = Visibility.Collapsed;
             BuildProgressBar.IsIndeterminate = false;
             if (_selectedProject is not null)
-                ProjectDiscoveryService.RefreshBuildStatus(_selectedProject);
+            {
+                var sel = _selectedProject;
+                var st = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(sel));
+                ProjectDiscoveryService.ApplyBuildStatus(sel, st);
+            }
             UpdateInspectorUI();
         }
     }
@@ -369,7 +424,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        ProjectDiscoveryService.RefreshBuildStatus(project);
+        var freshStatus = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
+        ProjectDiscoveryService.ApplyBuildStatus(project, freshStatus);
+        UpdateInspectorUI();
+
         if (!project.IsCpp || project.BuildStatus == ProjectBuildStatus.UpToDate)
         {
             _buildService.LaunchEditor(project);
@@ -593,8 +651,9 @@ public partial class MainWindow : Window
             _settings.Save();
             _selectedProject.EffectiveEngine = EngineDiscoveryService.MatchEngine(
                 _selectedProject.EngineAssociation, _selectedProject.EngineOverrideRoot, _engines);
-            ProjectDiscoveryService.RefreshBuildStatus(_selectedProject);
+            _engineComboOverrideRoot = _selectedProject.EngineOverrideRoot;
             UpdateInspectorUI();
+            _ = RefreshProjectStatusAsync(_selectedProject);
         }
     }
 

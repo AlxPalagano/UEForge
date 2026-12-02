@@ -10,6 +10,8 @@ namespace UELauncher.Views;
 public partial class SettingsDialog : Window
 {
     private readonly AppSettings _settings;
+    private readonly List<string> _workingScanRoots;
+    private readonly List<string> _workingCustomEngines;
     private List<EngineInstall> _engines;
 
     public SettingsDialog(AppSettings settings, List<EngineInstall> engines)
@@ -17,6 +19,8 @@ public partial class SettingsDialog : Window
         InitializeComponent();
         NativeWindowTheme.ApplyDarkTitleBar(this);
         _settings = settings;
+        _workingScanRoots = new List<string>(settings.ScanRoots);
+        _workingCustomEngines = new List<string>(settings.CustomEnginePaths);
         _engines = engines;
         RefreshLists();
     }
@@ -24,9 +28,9 @@ public partial class SettingsDialog : Window
     private void RefreshLists()
     {
         ScanRootsList.ItemsSource = null;
-        ScanRootsList.ItemsSource = _settings.ScanRoots.ToList();
+        ScanRootsList.ItemsSource = _workingScanRoots.ToList();
 
-        _engines = EngineDiscoveryService.DiscoverEngines(_settings.CustomEnginePaths);
+        _engines = EngineDiscoveryService.DiscoverEngines(_workingCustomEngines);
         EnginesList.ItemsSource = null;
         EnginesList.ItemsSource = _engines.Select(e =>
             e.IsCustom ? $"[Custom] {e.DisplayName}  —  {e.RootPath}" : $"{e.DisplayName}  —  {e.RootPath}").ToList();
@@ -40,9 +44,9 @@ public partial class SettingsDialog : Window
         };
         if (dlg.ShowDialog(this) == true && Directory.Exists(dlg.FolderName))
         {
-            if (!_settings.ScanRoots.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
+            if (!_workingScanRoots.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
             {
-                _settings.ScanRoots.Add(dlg.FolderName);
+                _workingScanRoots.Add(dlg.FolderName);
                 RefreshLists();
             }
         }
@@ -52,7 +56,7 @@ public partial class SettingsDialog : Window
     {
         if (ScanRootsList.SelectedItem is string path)
         {
-            _settings.ScanRoots.RemoveAll(r => r.Equals(path, StringComparison.OrdinalIgnoreCase));
+            _workingScanRoots.RemoveAll(r => r.Equals(path, StringComparison.OrdinalIgnoreCase));
             RefreshLists();
         }
     }
@@ -75,9 +79,9 @@ public partial class SettingsDialog : Window
                     MessageBoxImage.Warning);
                 return;
             }
-            if (!_settings.CustomEnginePaths.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
+            if (!_workingCustomEngines.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
             {
-                _settings.CustomEnginePaths.Add(dlg.FolderName);
+                _workingCustomEngines.Add(dlg.FolderName);
                 RefreshLists();
             }
         }
@@ -98,13 +102,15 @@ public partial class SettingsDialog : Window
                     MessageBoxImage.Information);
                 return;
             }
-            _settings.CustomEnginePaths.RemoveAll(p => p.Equals(eng.RootPath, StringComparison.OrdinalIgnoreCase));
+            _workingCustomEngines.RemoveAll(p => p.Equals(eng.RootPath, StringComparison.OrdinalIgnoreCase));
             RefreshLists();
         }
     }
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
+        _settings.ScanRoots = new List<string>(_workingScanRoots);
+        _settings.CustomEnginePaths = new List<string>(_workingCustomEngines);
         _settings.Save();
         DialogResult = true;
         Close();
