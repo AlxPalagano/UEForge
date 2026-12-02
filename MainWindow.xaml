@@ -14,8 +14,8 @@
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" MinHeight="180" />
+            <RowDefinition x:Name="ConsoleRow" Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- ================= TOP HEADER BAR ================= -->
@@ -357,11 +357,48 @@
             </Border>
         </Grid>
 
-        <!-- ================= BOTTOM COLLAPSIBLE BUILD CONSOLE ================= -->
-        <Border Grid.Row="2" Background="#0B0E14" BorderBrush="#222B3B" BorderThickness="0,1,0,0">
-            <StackPanel>
+        <!-- ================= BOTTOM COLLAPSIBLE & RESIZABLE BUILD CONSOLE ================= -->
+        <Border Grid.Row="2" Background="#0B0E14">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="8" />
+                    <RowDefinition Height="38" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- Top Drag-to-Resize Handle -->
+                <Thumb x:Name="ConsoleResizeThumb" Grid.Row="0" Cursor="SizeNS"
+                       ToolTip="Drag to resize Build Console"
+                       DragDelta="ConsoleResizeThumb_DragDelta"
+                       DragCompleted="ConsoleResizeThumb_DragCompleted">
+                    <Thumb.Template>
+                        <ControlTemplate TargetType="Thumb">
+                            <Grid Background="Transparent">
+                                <Border x:Name="TopLine" Height="1" VerticalAlignment="Top" Background="#222B3B" />
+                                <Border x:Name="GripPill" Width="42" Height="3" CornerRadius="1.5"
+                                        VerticalAlignment="Center" HorizontalAlignment="Center"
+                                        Background="#334155" Opacity="0.6" />
+                            </Grid>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="TopLine" Property="Height" Value="2" />
+                                    <Setter TargetName="TopLine" Property="Background" Value="#38BDF8" />
+                                    <Setter TargetName="GripPill" Property="Background" Value="#38BDF8" />
+                                    <Setter TargetName="GripPill" Property="Opacity" Value="1" />
+                                </Trigger>
+                                <Trigger Property="IsDragging" Value="True">
+                                    <Setter TargetName="TopLine" Property="Height" Value="2" />
+                                    <Setter TargetName="TopLine" Property="Background" Value="#38BDF8" />
+                                    <Setter TargetName="GripPill" Property="Background" Value="#38BDF8" />
+                                    <Setter TargetName="GripPill" Property="Opacity" Value="1" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Thumb.Template>
+                </Thumb>
+
                 <!-- Console Header Strip -->
-                <Grid Height="38" Margin="16,0">
+                <Grid Grid.Row="1" Height="38" Margin="16,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
@@ -371,7 +408,8 @@
                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button x:Name="ToggleConsoleBtn" Content="&#x25B2;  Build Console"
                                 Background="Transparent" BorderThickness="0" Foreground="#CBD5E1"
-                                FontWeight="SemiBold" FontSize="12" Cursor="Hand" Click="ToggleConsole_Click" />
+                                FontWeight="SemiBold" FontSize="12" Cursor="Hand"
+                                FocusVisualStyle="{x:Null}" Click="ToggleConsole_Click" />
                         <TextBlock x:Name="ConsoleStatusText" Text="Ready" FontSize="12" Foreground="#64748B"
                                    Margin="14,0,0,0" VerticalAlignment="Center" />
                     </StackPanel>
@@ -393,12 +431,12 @@
                 </Grid>
 
                 <!-- Expandable Log Output -->
-                <RichTextBox x:Name="ConsoleBox" Height="210" Visibility="Collapsed"
+                <RichTextBox x:Name="ConsoleBox" Grid.Row="2" Visibility="Collapsed"
                              Background="#090C11" Foreground="#CBD5E1" BorderBrush="#1C2433" BorderThickness="0,1,0,0"
                              FontFamily="Consolas" FontSize="12" IsReadOnly="True"
                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                              Padding="14,8" />
-            </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

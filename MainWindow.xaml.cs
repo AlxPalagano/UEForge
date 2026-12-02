@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -27,6 +28,7 @@ public partial class MainWindow : Window
     private UnrealProject? _selectedProject;
     private bool _suppressEngineCombo;
     private bool _isConsoleExpanded;
+    private double _consoleExpandedHeight = 256;
     private bool _isPolling;
     private string? _engineComboProjectPath;
     private string? _engineComboOverrideRoot;
@@ -46,6 +48,7 @@ public partial class MainWindow : Window
         _settings = AppSettings.Load();
         Width = Math.Max(MinWidth, _settings.WindowWidth);
         Height = Math.Max(MinHeight, _settings.WindowHeight);
+        _consoleExpandedHeight = Math.Max(95, _settings.ConsoleHeight);
 
         // Select persisted sort mode
         foreach (ComboBoxItem item in SortCombo.Items)
@@ -77,6 +80,14 @@ public partial class MainWindow : Window
             _editorPollTimer.Start();
         };
 
+        SizeChanged += (_, _) =>
+        {
+            if (_isConsoleExpanded)
+            {
+                ApplyConsoleRowHeight(_consoleExpandedHeight);
+            }
+        };
+
         Closing += (_, _) =>
         {
             var bounds = WindowState == WindowState.Normal
@@ -84,6 +95,7 @@ public partial class MainWindow : Window
                 : RestoreBounds;
             _settings.WindowWidth = bounds.Width;
             _settings.WindowHeight = bounds.Height;
+            _settings.ConsoleHeight = _consoleExpandedHeight;
             _settings.Save();
             if (_buildService.IsBusy) _buildService.CancelActiveTask();
         };
@@ -670,11 +682,60 @@ public partial class MainWindow : Window
     // Console Helpers
     // =========================================================================
 
+    private double GetMaxConsoleHeight()
+    {
+        double available = ActualHeight > 0 ? ActualHeight - 250 : Height - 250;
+        return Math.Max(140, available);
+    }
+
+    private void ApplyConsoleRowHeight(double desiredHeight)
+    {
+        double clamped = Math.Clamp(desiredHeight, 95, GetMaxConsoleHeight());
+        ConsoleRow.Height = new GridLength(clamped, GridUnitType.Pixel);
+    }
+
     private void SetConsoleExpanded(bool expanded)
     {
         _isConsoleExpanded = expanded;
         ConsoleBox.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
         ToggleConsoleBtn.Content = expanded ? "\u25BC  Build Console" : "\u25B2  Build Console";
+        if (expanded)
+        {
+            ApplyConsoleRowHeight(_consoleExpandedHeight);
+        }
+        else
+        {
+            ConsoleRow.Height = GridLength.Auto;
+        }
+    }
+
+    private void ConsoleResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (!_isConsoleExpanded)
+        {
+            // Dragging upward from the collapsed bar opens the console smoothly
+            if (e.VerticalChange < -3)
+            {
+                _consoleExpandedHeight = Math.Clamp(95 - e.VerticalChange, 95, GetMaxConsoleHeight());
+                SetConsoleExpanded(true);
+            }
+            return;
+        }
+
+        double currentHeight = ConsoleRow.Height.IsAbsolute ? ConsoleRow.Height.Value : _consoleExpandedHeight;
+        double nextHeight = currentHeight - e.VerticalChange;
+        double maxHeight = GetMaxConsoleHeight();
+        _consoleExpandedHeight = Math.Clamp(nextHeight, 95, maxHeight);
+        ConsoleRow.Height = new GridLength(_consoleExpandedHeight, GridUnitType.Pixel);
+    }
+
+    private void ConsoleResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        if (_isConsoleExpanded)
+        {
+            _settings.ConsoleHeight = _consoleExpandedHeight;
+            _settings.Save();
+        }
     }
 
     private void ToggleConsole_Click(object sender, RoutedEventArgs e) => SetConsoleExpanded(!_isConsoleExpanded);

@@ -13,6 +13,7 @@ public sealed class AppSettings
     public string SortMode { get; set; } = "Recent";
     public double WindowWidth { get; set; } = 1280;
     public double WindowHeight { get; set; } = 820;
+    public double ConsoleHeight { get; set; } = 256;
 
     private static string SettingsDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "UELauncher");
