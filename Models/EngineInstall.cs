@@ -13,6 +13,8 @@ public sealed class EngineInstall
     public string RunUatBatPath => Path.Combine(RootPath, "Engine", "Build", "BatchFiles", "RunUAT.bat");
     public string UbtExePath => Path.Combine(RootPath, "Engine", "Binaries", "DotNET", "UnrealBuildTool", "UnrealBuildTool.exe");
     public string EditorExePath => Path.Combine(RootPath, "Engine", "Binaries", "Win64", "UnrealEditor.exe");
+    public string EditorModulesPath => Path.Combine(RootPath, "Engine", "Binaries", "Win64", "UnrealEditor.modules");
+    public string BuildVersionPath => Path.Combine(RootPath, "Engine", "Build", "Build.version");
 
     public bool IsValid => File.Exists(BuildBatPath) && File.Exists(EditorExePath);
 

@@ -37,8 +37,9 @@ public sealed class UnrealProject : INotifyPropertyChanged
     public int EnabledPluginCount { get; init; }
     public DateTime LastModified { get; init; }
     public string? ThumbnailPath { get; init; }
-    public string? SolutionPath { get; init; }
+    public string? SolutionPath { get; set; }
     public bool HasPreBuildTonemapper { get; init; }
+    public bool HasRootSource { get; init; }
 
     public bool IsFavorite
     {

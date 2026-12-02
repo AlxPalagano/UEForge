@@ -109,6 +109,7 @@ public sealed class BuildService
 
         if (code == 0)
         {
+            project.SolutionPath = ProjectDiscoveryService.FindSolutionPath(project.ProjectDir, project.Name);
             Emit("Project files regenerated successfully.", LogSeverity.Success);
             ProgressChanged?.Invoke(100, "Project files up to date.");
             return true;
@@ -129,7 +130,8 @@ public sealed class BuildService
 
         await RunPreBuildHookIfPresentAsync(project);
 
-        if (regenerateFirst || (project.IsCpp && string.IsNullOrEmpty(project.SolutionPath)))
+        project.SolutionPath ??= ProjectDiscoveryService.FindSolutionPath(project.ProjectDir, project.Name);
+        if (regenerateFirst || (project.IsCpp && project.HasRootSource && string.IsNullOrEmpty(project.SolutionPath)))
         {
             if (!await RegenerateProjectFilesAsync(project))
                 return false;
@@ -144,7 +146,8 @@ public sealed class BuildService
             $"{project.EditorTarget} Win64 Development -Project=\"{project.UProjectPath}\" -WaitMutex",
             project.ProjectDir);
 
-        ProjectDiscoveryService.RefreshBuildStatus(project);
+        var status = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
+        ProjectDiscoveryService.ApplyBuildStatus(project, status);
 
         if (code == 0)
         {
@@ -192,8 +195,16 @@ public sealed class BuildService
             var pluginsDir = Path.Combine(project.ProjectDir, "Plugins");
             if (Directory.Exists(pluginsDir))
             {
-                foreach (var pDir in Directory.EnumerateDirectories(pluginsDir))
+                foreach (var upluginPath in ProjectDiscoveryService.EnumeratePluginDescriptors(pluginsDir))
                 {
+                    var pDir = Path.GetDirectoryName(upluginPath)!;
+                    var pName = Path.GetFileNameWithoutExtension(upluginPath);
+                    if (ProjectDiscoveryService.IsPrecompiledPlugin(pDir))
+                    {
+                        Emit($"Skipped precompiled plugin (preserving binaries): {pName}", LogSeverity.Info);
+                        continue;
+                    }
+
                     SafeDeleteDir(Path.Combine(pDir, "Binaries"));
                     SafeDeleteDir(Path.Combine(pDir, "Intermediate"));
                 }
@@ -205,7 +216,9 @@ public sealed class BuildService
             }
         });
 
-        if (!await RegenerateProjectFilesAsync(project))
+        project.SolutionPath = null;
+
+        if (project.HasRootSource && !await RegenerateProjectFilesAsync(project))
             return false;
 
         return await BuildEditorAsync(project, regenerateFirst: false);
@@ -229,9 +242,12 @@ public sealed class BuildService
         ProgressChanged?.Invoke(null, $"Packaging {project.Name} (Win64 {config})...");
         Emit($"=== Packaging {project.Name} -> {archiveDir} ===", LogSeverity.Progress);
 
-        var args = $"BuildCookRun -project=\"{project.UProjectPath}\" -noP4 -platform=Win64 " +
+        var gameTarget = ProjectDiscoveryService.DetectDefaultGameTarget(project.ProjectDir);
+        var targetArg = !string.IsNullOrEmpty(gameTarget) ? $"-target={gameTarget} " : "";
+
+        var args = $"BuildCookRun -project=\"{project.UProjectPath}\" {targetArg}-noP4 -platform=Win64 " +
                    $"-clientconfig={config} -serverconfig={config} -cook -allmaps -build -stage -pak -archive " +
-                   $"-archivedirectory=\"{archiveDir}\" -utf8output";
+                   $"-archivedirectory=\"{archiveDir}\" -utf8output -unattended";
 
         var code = await RunProcessAsync(uat, args, project.ProjectDir);
         if (code == 0)
@@ -278,6 +294,8 @@ public sealed class BuildService
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
             await proc.WaitForExitAsync(_cts.Token);
+            // Parameterless WaitForExit ensures asynchronous stdout/stderr readers flush all trailing lines.
+            proc.WaitForExit();
             return proc.ExitCode;
         }
         catch (OperationCanceledException)
@@ -312,8 +330,10 @@ public sealed class BuildService
         }
 
         var lower = line.ToLowerInvariant();
-        if (isErrorStream || lower.Contains("error c") || lower.Contains("error lnk") ||
-            lower.Contains(": error:") || lower.Contains("fatal error") || lower.Contains("result: failed"))
+        if (isErrorStream || lower.StartsWith("error:") || lower.Contains(" error:") ||
+            lower.Contains("error c") || lower.Contains("error cs") || lower.Contains("error lnk") ||
+            lower.Contains("error msb") || lower.Contains(": error:") || lower.Contains("fatal error") ||
+            lower.Contains("result: failed") || lower.Contains("unhandled exception"))
         {
             Emit(line, LogSeverity.Error);
         }
