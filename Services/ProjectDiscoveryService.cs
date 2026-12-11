@@ -1022,7 +1022,9 @@ public static class ProjectDiscoveryService
     {
         var projList = projects.ToList();
         var runningProcs = Process.GetProcessesByName("UnrealEditor");
-        if (runningProcs.Length == 0)
+        bool anyRunning = runningProcs.Length > 0;
+        foreach (var rp in runningProcs) rp.Dispose();
+        if (!anyRunning)
         {
             foreach (var p in projList)
             {

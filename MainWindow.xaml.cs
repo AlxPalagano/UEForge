@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     private bool _isConsoleExpanded;
     private double _consoleExpandedHeight = 256;
     private bool _isPolling;
+    private bool _isLaunching;
     private string? _engineComboProjectPath;
     private string? _engineComboOverrideRoot;
     private int _enginesGeneration;
@@ -279,6 +280,11 @@ public partial class MainWindow : Window
             PrimaryRunTitle.Text = "Select Engine Below";
             PrimaryRunSub.Text = $"Engine '{p.EngineAssociation}' not detected";
         }
+        else if (p.IsEditorRunning)
+        {
+            PrimaryRunTitle.Text = "\u2197  Focus Running Editor";
+            PrimaryRunSub.Text = $"Running (PID {p.RunningEditorPid}) \u2014 click to bring window to front";
+        }
         else if (p.IsCpp && p.BuildStatus == ProjectBuildStatus.BuildNeeded)
         {
             PrimaryRunTitle.Text = "\u25B6  Build & Run";
@@ -292,7 +298,7 @@ public partial class MainWindow : Window
                 : $"Blueprint project \u2014 instant launch ({p.EffectiveEngine?.DisplayName})";
         }
 
-        bool busy = _buildService.IsBusy;
+        bool busy = _buildService.IsBusy || _isLaunching;
         bool hasEngine = p.EffectiveEngine is not null;
         PrimaryRunBtn.IsEnabled = !busy && hasEngine;
         BtnLaunchOnly.IsEnabled = !busy && hasEngine;
@@ -426,8 +432,59 @@ public partial class MainWindow : Window
         }
     }
 
+    private void LaunchAndMonitorEditor(UnrealProject project)
+    {
+        var proc = _buildService.LaunchEditor(project);
+        if (proc is null)
+        {
+            SetConsoleExpanded(true);
+            ConsoleStatusText.Text = $"Failed to launch {project.Name}";
+            return;
+        }
+
+        int pid = proc.Id;
+        project.IsEditorRunning = true;
+        project.RunningEditorPid = pid;
+        ConsoleStatusText.Text = $"Launched {project.Name} (PID {pid})";
+        UpdateInspectorUI();
+
+        _ = MonitorLaunchedEditorAsync(project, proc, pid);
+    }
+
+    private async Task MonitorLaunchedEditorAsync(UnrealProject project, Process proc, int pid)
+    {
+        var startUtc = DateTime.UtcNow;
+        int exitCode = 0;
+        try
+        {
+            await proc.WaitForExitAsync();
+            exitCode = proc.ExitCode;
+        }
+        catch { }
+        finally
+        {
+            proc.Dispose();
+        }
+
+        var elapsed = DateTime.UtcNow - startUtc;
+        await Dispatcher.InvokeAsync(async () =>
+        {
+            if (elapsed < TimeSpan.FromSeconds(25) && exitCode != 0)
+            {
+                SetConsoleExpanded(true);
+                AppendConsoleLine(new BuildLogEntry(
+                    $"Unreal Editor for {project.Name} (PID {pid}) exited shortly after launch (exit code {exitCode}). Click 'Latest Log' to inspect startup errors.",
+                    LogSeverity.Error));
+                ConsoleStatusText.Text = $"{project.Name} exited with code {exitCode}";
+            }
+            await PollRunningEditorsAsync();
+        });
+    }
+
     private async Task SmartBuildAndRunProjectAsync(UnrealProject project)
     {
+        if (_buildService.IsBusy || _isLaunching) return;
+
         if (project.EffectiveEngine is null)
         {
             System.Windows.MessageBox.Show(
@@ -436,15 +493,38 @@ public partial class MainWindow : Window
             return;
         }
 
-        var freshStatus = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
-        ProjectDiscoveryService.ApplyBuildStatus(project, freshStatus);
+        _isLaunching = true;
         UpdateInspectorUI();
-
-        if (!project.IsCpp || project.BuildStatus == ProjectBuildStatus.UpToDate)
+        try
         {
-            _buildService.LaunchEditor(project);
-            ConsoleStatusText.Text = $"Launched {project.Name}";
-            return;
+            await ProjectDiscoveryService.RefreshRunningEditorsAsync(new[] { project });
+            if (project.IsEditorRunning && project.RunningEditorPid is int runningPid)
+            {
+                bool focused = NativeWindowTheme.TryBringProcessWindowToFront(runningPid);
+                AppendConsoleLine(new BuildLogEntry(
+                    focused
+                        ? $"Unreal Editor is already running for {project.Name} (PID {runningPid}) \u2014 brought existing window to front."
+                        : $"Unreal Editor is already running for {project.Name} (PID {runningPid}). Close it first or wait for it to finish starting.",
+                    LogSeverity.Warning));
+                ConsoleStatusText.Text = $"{project.Name} already running (PID {runningPid})";
+                UpdateInspectorUI();
+                return;
+            }
+
+            var freshStatus = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
+            ProjectDiscoveryService.ApplyBuildStatus(project, freshStatus);
+            UpdateInspectorUI();
+
+            if (!project.IsCpp || project.BuildStatus == ProjectBuildStatus.UpToDate)
+            {
+                LaunchAndMonitorEditor(project);
+                return;
+            }
+        }
+        finally
+        {
+            _isLaunching = false;
+            UpdateInspectorUI();
         }
 
         if (!await ConfirmIfEditorRunningForBuildAsync(project)) return;
@@ -454,7 +534,7 @@ public partial class MainWindow : Window
             bool ok = await _buildService.BuildEditorAsync(project, regenerateFirst: false);
             if (ok)
             {
-                _buildService.LaunchEditor(project);
+                LaunchAndMonitorEditor(project);
             }
         });
     }
@@ -537,12 +617,45 @@ public partial class MainWindow : Window
             await SmartBuildAndRunProjectAsync(_selectedProject);
     }
 
-    private void LaunchOnly_Click(object sender, RoutedEventArgs e)
+    private async void LaunchOnly_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedProject is not null)
+        if (_selectedProject is null || _buildService.IsBusy || _isLaunching) return;
+
+        var project = _selectedProject;
+        _isLaunching = true;
+        UpdateInspectorUI();
+        try
         {
-            _buildService.LaunchEditor(_selectedProject);
-            ConsoleStatusText.Text = $"Launched {_selectedProject.Name}";
+            await ProjectDiscoveryService.RefreshRunningEditorsAsync(new[] { project });
+            if (project.IsEditorRunning && project.RunningEditorPid is int runningPid)
+            {
+                var choice = System.Windows.MessageBox.Show(
+                    $"Unreal Editor is already running for '{project.Name}' (PID {runningPid}).\n\n" +
+                    "  \u2022 Yes = Bring existing Editor window to front\n" +
+                    "  \u2022 No = Launch a second Editor instance anyway\n" +
+                    "  \u2022 Cancel = Do nothing",
+                    "Editor Already Running",
+                    MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Information);
+
+                if (choice == MessageBoxResult.Cancel) return;
+                if (choice == MessageBoxResult.Yes)
+                {
+                    NativeWindowTheme.TryBringProcessWindowToFront(runningPid);
+                    AppendConsoleLine(new BuildLogEntry(
+                        $"Unreal Editor is already running for {project.Name} (PID {runningPid}) \u2014 brought existing window to front.",
+                        LogSeverity.Warning));
+                    ConsoleStatusText.Text = $"{project.Name} already running (PID {runningPid})";
+                    return;
+                }
+            }
+
+            LaunchAndMonitorEditor(project);
+        }
+        finally
+        {
+            _isLaunching = false;
+            UpdateInspectorUI();
         }
     }
 

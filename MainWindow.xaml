@@ -280,18 +280,27 @@
                         <!-- Status Callout -->
                         <Border x:Name="InspectorStatusBorder" Background="#19212E" BorderBrush="#2A364B" BorderThickness="1"
                                 CornerRadius="8" Padding="12,10" Margin="0,0,0,14">
-                            <DockPanel>
-                                <Button x:Name="CloseEditorBtn" DockPanel.Dock="Right" Content="Close Editor"
-                                        Style="{StaticResource DangerButton}" Padding="9,4" FontSize="11.5"
-                                        Visibility="Collapsed" Click="CloseRunningEditor_Click" />
-                                <StackPanel>
-                                    <StackPanel Orientation="Horizontal">
-                                        <Ellipse x:Name="InspectorStatusDot" Width="8" Height="8" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="InspectorStatusTitle" FontSize="12.5" FontWeight="SemiBold" Foreground="#F1F5F9" />
-                                    </StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Ellipse x:Name="InspectorStatusDot" Grid.Column="0" Width="8" Height="8" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="InspectorStatusTitle" Grid.Column="1" FontSize="12.5" FontWeight="SemiBold" Foreground="#F1F5F9"
+                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                    </Grid>
                                     <TextBlock x:Name="InspectorStatusDetail" FontSize="11.5" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,3,0,0" />
                                 </StackPanel>
-                            </DockPanel>
+                                <Button x:Name="CloseEditorBtn" Grid.Column="1" Content="Close Editor"
+                                        Style="{StaticResource DangerButton}" Padding="9,5" FontSize="11.5"
+                                        VerticalAlignment="Center" Visibility="Collapsed" Click="CloseRunningEditor_Click" />
+                            </Grid>
                         </Border>
 
                         <!-- Primary CTA: Smart Build & Run -->

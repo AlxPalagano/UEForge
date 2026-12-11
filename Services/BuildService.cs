@@ -41,29 +41,37 @@ public sealed class BuildService
         catch { }
     }
 
-    public void LaunchEditor(UnrealProject project)
+    public Process? LaunchEditor(UnrealProject project)
     {
         if (project.EffectiveEngine is null)
         {
             Emit($"Cannot launch {project.Name}: no matching Unreal Engine installation.", LogSeverity.Error);
-            return;
+            return null;
         }
 
         var exe = project.EffectiveEngine.EditorExePath;
         if (!File.Exists(exe))
         {
             Emit($"UnrealEditor.exe not found at {exe}", LogSeverity.Error);
-            return;
+            return null;
         }
 
-        Emit($"Launching {project.Name} with {project.EffectiveEngine.DisplayName}...", LogSeverity.Success);
-        Process.Start(new ProcessStartInfo
+        try
         {
-            FileName = exe,
-            Arguments = $"\"{project.UProjectPath}\"",
-            WorkingDirectory = project.ProjectDir,
-            UseShellExecute = true
-        });
+            Emit($"Launching {project.Name} with {project.EffectiveEngine.DisplayName}...", LogSeverity.Success);
+            return Process.Start(new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = $"\"{project.UProjectPath}\"",
+                WorkingDirectory = project.ProjectDir,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            Emit($"Failed to launch {project.Name}: {ex.Message}", LogSeverity.Error);
+            return null;
+        }
     }
 
     public async Task<bool> RunPreBuildHookIfPresentAsync(UnrealProject project)
