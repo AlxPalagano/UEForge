@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 using UELauncher.Models;
 
@@ -19,23 +20,80 @@ public sealed record BuildLogEntry(string Text, LogSeverity Severity);
 public sealed class BuildService
 {
     private static readonly Regex UbtStepRegex = new(@"^\s*\[(\d+)/(\d+)\]", RegexOptions.Compiled);
-    private Process? _activeProcess;
-    private CancellationTokenSource? _cts;
+    private static readonly Regex MissingLibRegex = new(
+        @"(?:cannot open input file\s+'([^']+\.lib)'|Library\s+'([^']+\.lib)'\s+was not resolvable to a file)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public bool IsBusy => _activeProcess is not null;
+    private readonly object _errorLock = new();
+    private readonly List<string> _capturedErrors = new();
+    private readonly List<string> _missingLibPaths = new();
+
+    private Process? _activeProcess;
+    private CancellationTokenSource? _operationCts;
+    private int _operationDepth;
+
+    public bool IsBusy => Volatile.Read(ref _operationDepth) > 0 || _activeProcess is not null;
 
     public event Action<BuildLogEntry>? LogReceived;
     public event Action<double?, string>? ProgressChanged;
+
+    private bool IsCancelled => _operationCts?.IsCancellationRequested == true;
+
+    private IDisposable BeginOperationScope()
+    {
+        if (Interlocked.Increment(ref _operationDepth) == 1)
+        {
+            _operationCts?.Dispose();
+            _operationCts = new CancellationTokenSource();
+            ClearCapturedDiagnostics();
+        }
+        return new OperationScope(this);
+    }
+
+    private void EndOperationScope()
+    {
+        if (Interlocked.Decrement(ref _operationDepth) <= 0)
+        {
+            Volatile.Write(ref _operationDepth, 0);
+            _operationCts?.Dispose();
+            _operationCts = null;
+        }
+    }
+
+    private sealed class OperationScope(BuildService owner) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            owner.EndOperationScope();
+        }
+    }
+
+    private void ClearCapturedDiagnostics()
+    {
+        lock (_errorLock)
+        {
+            _capturedErrors.Clear();
+            _missingLibPaths.Clear();
+        }
+    }
 
     public void CancelActiveTask()
     {
         try
         {
-            _cts?.Cancel();
+            bool wasBusy = IsBusy;
+            _operationCts?.Cancel();
             if (_activeProcess is { HasExited: false } proc)
             {
                 proc.Kill(entireProcessTree: true);
+            }
+            if (wasBusy)
+            {
                 Emit("Build cancelled by user.", LogSeverity.Warning);
+                ProgressChanged?.Invoke(0, "Build cancelled.");
             }
         }
         catch { }
@@ -95,6 +153,8 @@ public sealed class BuildService
 
     public async Task<bool> RegenerateProjectFilesAsync(UnrealProject project)
     {
+        using var scope = BeginOperationScope();
+
         if (project.EffectiveEngine is null)
         {
             Emit("No engine associated with this project.", LogSeverity.Error);
@@ -108,6 +168,7 @@ public sealed class BuildService
             return false;
         }
 
+        ClearCapturedDiagnostics();
         ProgressChanged?.Invoke(null, $"Generating project files for {project.Name}...");
         Emit($"=== Regenerating VS Project Files ({project.Name}) ===", LogSeverity.Progress);
         var code = await RunProcessAsync(
@@ -123,34 +184,50 @@ public sealed class BuildService
             return true;
         }
 
-        Emit($"Project file generation failed (exit code {code}).", LogSeverity.Error);
-        ProgressChanged?.Invoke(0, "Failed.");
+        if (!IsCancelled)
+        {
+            EmitFailureSummary();
+            Emit($"Project file generation failed (exit code {code}).", LogSeverity.Error);
+            ProgressChanged?.Invoke(0, BuildFailureStatusText("Project file generation failed", code));
+        }
         return false;
     }
 
     public async Task<bool> BuildEditorAsync(UnrealProject project, bool regenerateFirst = false)
     {
+        using var scope = BeginOperationScope();
+
         if (project.EffectiveEngine is null)
         {
             Emit("No engine associated with this project.", LogSeverity.Error);
             return false;
         }
 
+        var buildBat = project.EffectiveEngine.BuildBatPath;
+        if (!File.Exists(buildBat))
+        {
+            Emit($"Build.bat not found at {buildBat}", LogSeverity.Error);
+            return false;
+        }
+
         await RunPreBuildHookIfPresentAsync(project);
+        if (IsCancelled) return false;
 
         project.SolutionPath ??= ProjectDiscoveryService.FindSolutionPath(project.ProjectDir, project.Name);
         if (regenerateFirst || (project.IsCpp && project.HasRootSource && string.IsNullOrEmpty(project.SolutionPath)))
         {
             if (!await RegenerateProjectFilesAsync(project))
                 return false;
+            if (IsCancelled) return false;
         }
 
+        ClearCapturedDiagnostics();
         ProgressChanged?.Invoke(null, $"Building {project.EditorTarget} ({project.EffectiveEngine.DisplayName})...");
         Emit($"=== Building {project.EditorTarget} (Win64 Development) ===", LogSeverity.Progress);
         Emit($"Engine: {project.EffectiveEngine.RootPath}", LogSeverity.Info);
 
         var code = await RunProcessAsync(
-            project.EffectiveEngine.BuildBatPath,
+            buildBat,
             $"{project.EditorTarget} Win64 Development -Project=\"{project.UProjectPath}\" -WaitMutex",
             project.ProjectDir);
 
@@ -164,13 +241,19 @@ public sealed class BuildService
             return true;
         }
 
-        Emit($"Build failed for {project.Name} (exit code {code}).", LogSeverity.Error);
-        ProgressChanged?.Invoke(0, "Build failed.");
+        if (!IsCancelled)
+        {
+            EmitFailureSummary();
+            Emit($"Build failed for {project.Name} (exit code {code}).", LogSeverity.Error);
+            ProgressChanged?.Invoke(0, BuildFailureStatusText("Build failed", code));
+        }
         return false;
     }
 
     public async Task<bool> CleanRebuildAsync(UnrealProject project)
     {
+        using var scope = BeginOperationScope();
+
         if (project.EffectiveEngine is null)
         {
             Emit("No engine associated with this project.", LogSeverity.Error);
@@ -184,7 +267,7 @@ public sealed class BuildService
         {
             void SafeDeleteDir(string path)
             {
-                if (!Directory.Exists(path)) return;
+                if (IsCancelled || !Directory.Exists(path)) return;
                 try
                 {
                     Directory.Delete(path, true);
@@ -196,15 +279,49 @@ public sealed class BuildService
                 }
             }
 
-            SafeDeleteDir(Path.Combine(project.ProjectDir, "Binaries"));
+            void SafeCleanBinariesPreservingThirdParty(string binariesDir)
+            {
+                if (IsCancelled || !Directory.Exists(binariesDir)) return;
+                var thirdPartyDir = Path.Combine(binariesDir, "ThirdParty");
+                if (!Directory.Exists(thirdPartyDir))
+                {
+                    SafeDeleteDir(binariesDir);
+                    return;
+                }
+
+                // Preserve Binaries\ThirdParty (e.g. DLSS nvngx_dlss.dll, SDK runtime DLLs)
+                Emit($"Preserving vendored third-party binaries: {thirdPartyDir}", LogSeverity.Info);
+                try
+                {
+                    foreach (var subDir in Directory.EnumerateDirectories(binariesDir))
+                    {
+                        if (Path.GetFileName(subDir).Equals("ThirdParty", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        SafeDeleteDir(subDir);
+                    }
+                    foreach (var file in Directory.EnumerateFiles(binariesDir))
+                    {
+                        if (IsCancelled) return;
+                        try { File.Delete(file); }
+                        catch (Exception ex) { Emit($"Could not delete {file}: {ex.Message}", LogSeverity.Warning); }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Emit($"Could not clean {binariesDir}: {ex.Message}", LogSeverity.Warning);
+                }
+            }
+
+            SafeCleanBinariesPreservingThirdParty(Path.Combine(project.ProjectDir, "Binaries"));
             SafeDeleteDir(Path.Combine(project.ProjectDir, "Intermediate"));
             SafeDeleteDir(Path.Combine(project.ProjectDir, ".vs"));
 
             var pluginsDir = Path.Combine(project.ProjectDir, "Plugins");
-            if (Directory.Exists(pluginsDir))
+            if (!IsCancelled && Directory.Exists(pluginsDir))
             {
                 foreach (var upluginPath in ProjectDiscoveryService.EnumeratePluginDescriptors(pluginsDir))
                 {
+                    if (IsCancelled) break;
                     var pDir = Path.GetDirectoryName(upluginPath)!;
                     var pName = Path.GetFileNameWithoutExtension(upluginPath);
                     if (ProjectDiscoveryService.IsPrecompiledPlugin(pDir))
@@ -213,27 +330,35 @@ public sealed class BuildService
                         continue;
                     }
 
-                    SafeDeleteDir(Path.Combine(pDir, "Binaries"));
+                    SafeCleanBinariesPreservingThirdParty(Path.Combine(pDir, "Binaries"));
                     SafeDeleteDir(Path.Combine(pDir, "Intermediate"));
                 }
             }
 
-            foreach (var sln in Directory.EnumerateFiles(project.ProjectDir, "*.sln*", SearchOption.TopDirectoryOnly))
+            if (!IsCancelled)
             {
-                try { File.Delete(sln); } catch { }
+                foreach (var sln in Directory.EnumerateFiles(project.ProjectDir, "*.sln*", SearchOption.TopDirectoryOnly))
+                {
+                    try { File.Delete(sln); } catch { }
+                }
             }
         });
+
+        if (IsCancelled) return false;
 
         project.SolutionPath = null;
 
         if (project.HasRootSource && !await RegenerateProjectFilesAsync(project))
             return false;
+        if (IsCancelled) return false;
 
         return await BuildEditorAsync(project, regenerateFirst: false);
     }
 
     public async Task<bool> PackageWin64Async(UnrealProject project, string archiveDir, string config = "Development")
     {
+        using var scope = BeginOperationScope();
+
         if (project.EffectiveEngine is null)
         {
             Emit("No engine associated with this project.", LogSeverity.Error);
@@ -247,6 +372,7 @@ public sealed class BuildService
             return false;
         }
 
+        ClearCapturedDiagnostics();
         ProgressChanged?.Invoke(null, $"Packaging {project.Name} (Win64 {config})...");
         Emit($"=== Packaging {project.Name} -> {archiveDir} ===", LogSeverity.Progress);
 
@@ -265,14 +391,20 @@ public sealed class BuildService
             return true;
         }
 
-        Emit($"Packaging failed (exit code {code}).", LogSeverity.Error);
-        ProgressChanged?.Invoke(0, "Packaging failed.");
+        if (!IsCancelled)
+        {
+            EmitFailureSummary();
+            Emit($"Packaging failed (exit code {code}).", LogSeverity.Error);
+            ProgressChanged?.Invoke(0, BuildFailureStatusText("Packaging failed", code));
+        }
         return false;
     }
 
     private async Task<int> RunProcessAsync(string fileName, string arguments, string workingDir)
     {
-        _cts = new CancellationTokenSource();
+        var token = _operationCts?.Token ?? CancellationToken.None;
+        if (token.IsCancellationRequested) return -1;
+
         var psi = new ProcessStartInfo
         {
             FileName = fileName,
@@ -281,6 +413,8 @@ public sealed class BuildService
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
         };
 
@@ -301,7 +435,7 @@ public sealed class BuildService
             proc.Start();
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
-            await proc.WaitForExitAsync(_cts.Token);
+            await proc.WaitForExitAsync(token);
             // Parameterless WaitForExit ensures asynchronous stdout/stderr readers flush all trailing lines.
             proc.WaitForExit();
             return proc.ExitCode;
@@ -318,8 +452,6 @@ public sealed class BuildService
         finally
         {
             _activeProcess = null;
-            _cts?.Dispose();
-            _cts = null;
         }
     }
 
@@ -337,15 +469,34 @@ public sealed class BuildService
             return;
         }
 
+        var missingLibMatch = MissingLibRegex.Match(line);
+        if (missingLibMatch.Success)
+        {
+            var libPath = missingLibMatch.Groups[1].Success ? missingLibMatch.Groups[1].Value : missingLibMatch.Groups[2].Value;
+            if (!string.IsNullOrWhiteSpace(libPath))
+            {
+                lock (_errorLock)
+                {
+                    if (!_missingLibPaths.Contains(libPath, StringComparer.OrdinalIgnoreCase))
+                        _missingLibPaths.Add(libPath);
+                }
+            }
+        }
+
         var lower = line.ToLowerInvariant();
-        if (isErrorStream || lower.StartsWith("error:") || lower.Contains(" error:") ||
+        if (isErrorStream || lower.StartsWith("error:") || lower.StartsWith("error executing ") ||
+            lower.Contains(" error:") || lower.Contains(": error:") ||
             lower.Contains("error c") || lower.Contains("error cs") || lower.Contains("error lnk") ||
-            lower.Contains("error msb") || lower.Contains(": error:") || lower.Contains("fatal error") ||
+            lower.Contains("error msb") || lower.Contains("fatal error") ||
+            lower.Contains("cannot open input file") ||
             lower.Contains("result: failed") || lower.Contains("unhandled exception"))
         {
+            CaptureDiagnosticError(line, lower);
             Emit(line, LogSeverity.Error);
         }
-        else if (lower.Contains("warning:") || lower.Contains("warning c") || lower.Contains("deprecation:"))
+        else if (lower.Contains("warning:") || lower.Contains("warning c") || lower.Contains("warning cs") ||
+                 lower.Contains("warning lnk") || lower.Contains("warning msb") ||
+                 lower.Contains("deprecation:") || lower.Contains("was not resolvable to a file"))
         {
             Emit(line, LogSeverity.Warning);
         }
@@ -357,6 +508,69 @@ public sealed class BuildService
         {
             Emit(line, LogSeverity.Info);
         }
+    }
+
+    private void CaptureDiagnosticError(string line, string lower)
+    {
+        var trimmed = line.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return;
+        // Skip generic UBT wrapper lines so the real compiler/linker errors stay visible in the summary.
+        if (lower.StartsWith("result: failed") || lower.StartsWith("error executing "))
+            return;
+
+        lock (_errorLock)
+        {
+            if (_capturedErrors.Count < 12 &&
+                !_capturedErrors.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+            {
+                _capturedErrors.Add(trimmed);
+            }
+        }
+    }
+
+    private void EmitFailureSummary()
+    {
+        List<string> errors;
+        List<string> missingLibs;
+        lock (_errorLock)
+        {
+            errors = _capturedErrors.ToList();
+            missingLibs = _missingLibPaths.ToList();
+        }
+
+        if (errors.Count == 0 && missingLibs.Count == 0)
+            return;
+
+        Emit("--- Error Summary ---", LogSeverity.Error);
+        foreach (var err in errors)
+        {
+            Emit($"  {err}", LogSeverity.Error);
+        }
+
+        if (missingLibs.Count > 0)
+        {
+            var names = string.Join(", ", missingLibs.Select(Path.GetFileName).Distinct(StringComparer.OrdinalIgnoreCase));
+            Emit($"Hint: Missing required library file(s): {names}. Check that third-party plugin SDK binaries exist on disk (and are not excluded by .gitignore / .dvignore).", LogSeverity.Warning);
+        }
+    }
+
+    private string BuildFailureStatusText(string prefix, int exitCode)
+    {
+        lock (_errorLock)
+        {
+            if (_missingLibPaths.Count > 0)
+            {
+                var firstLib = Path.GetFileName(_missingLibPaths[0]);
+                return $"{prefix}: missing {firstLib}";
+            }
+            if (_capturedErrors.Count > 0)
+            {
+                var first = _capturedErrors[0];
+                if (first.Length > 72) first = first[..69] + "...";
+                return $"{prefix}: {first}";
+            }
+        }
+        return $"{prefix} (exit code {exitCode}).";
     }
 
     private void Emit(string text, LogSeverity severity) =>

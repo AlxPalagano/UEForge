@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -31,6 +32,7 @@ public partial class MainWindow : Window
     private double _consoleExpandedHeight = 256;
     private bool _isPolling;
     private bool _isLaunching;
+    private bool _isBuildRunning;
     private string? _engineComboProjectPath;
     private string? _engineComboOverrideRoot;
     private int _enginesGeneration;
@@ -136,7 +138,7 @@ public partial class MainWindow : Window
 
     private async Task PollRunningEditorsAsync()
     {
-        if (_isPolling || _allProjects.Count == 0 || _buildService.IsBusy) return;
+        if (_isPolling || _allProjects.Count == 0 || _isBuildRunning || _buildService.IsBusy) return;
         _isPolling = true;
         try
         {
@@ -298,7 +300,7 @@ public partial class MainWindow : Window
                 : $"Blueprint project \u2014 instant launch ({p.EffectiveEngine?.DisplayName})";
         }
 
-        bool busy = _buildService.IsBusy || _isLaunching;
+        bool busy = _isBuildRunning || _buildService.IsBusy || _isLaunching;
         bool hasEngine = p.EffectiveEngine is not null;
         PrimaryRunBtn.IsEnabled = !busy && hasEngine;
         BtnLaunchOnly.IsEnabled = !busy && hasEngine;
@@ -401,8 +403,9 @@ public partial class MainWindow : Window
 
     private async Task RunManagedBuildAsync(Func<Task> action)
     {
-        if (_buildService.IsBusy) return;
+        if (_isBuildRunning || _buildService.IsBusy) return;
 
+        _isBuildRunning = true;
         SetConsoleExpanded(true);
         CancelBuildBtn.Visibility = Visibility.Visible;
         BuildProgressBar.Visibility = Visibility.Visible;
@@ -417,6 +420,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            _isBuildRunning = false;
             _buildStopwatch.Stop();
             _elapsedTimer.Stop();
             ElapsedTimerText.Text = _buildStopwatch.Elapsed.ToString(@"mm\:ss");
@@ -483,7 +487,7 @@ public partial class MainWindow : Window
 
     private async Task SmartBuildAndRunProjectAsync(UnrealProject project)
     {
-        if (_buildService.IsBusy || _isLaunching) return;
+        if (_isBuildRunning || _buildService.IsBusy || _isLaunching) return;
 
         if (project.EffectiveEngine is null)
         {
@@ -619,7 +623,7 @@ public partial class MainWindow : Window
 
     private async void LaunchOnly_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedProject is null || _buildService.IsBusy || _isLaunching) return;
+        if (_selectedProject is null || _isBuildRunning || _buildService.IsBusy || _isLaunching) return;
 
         var project = _selectedProject;
         _isLaunching = true;
@@ -661,16 +665,16 @@ public partial class MainWindow : Window
 
     private async void BuildEditor_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedProject is null) return;
+        if (_selectedProject is null || _isBuildRunning || _buildService.IsBusy) return;
         if (!await ConfirmIfEditorRunningForBuildAsync(_selectedProject)) return;
         await RunManagedBuildAsync(() => _buildService.BuildEditorAsync(_selectedProject, regenerateFirst: false));
     }
 
     private async void CleanRebuild_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedProject is null) return;
+        if (_selectedProject is null || _isBuildRunning || _buildService.IsBusy) return;
         var confirm = System.Windows.MessageBox.Show(
-            $"Clean Rebuild will delete Binaries, Intermediate, and .sln files for '{_selectedProject.Name}' (and its plugins), then regenerate and compile from scratch.\n\nProceed?",
+            $"Clean Rebuild will delete Binaries, Intermediate, and .sln files for '{_selectedProject.Name}' (preserving Binaries\\ThirdParty and precompiled plugins), then regenerate and compile from scratch.\n\nProceed?",
             "Confirm Clean Rebuild", MessageBoxButton.YesNo, MessageBoxImage.Question);
         if (confirm != MessageBoxResult.Yes) return;
 
@@ -680,23 +684,21 @@ public partial class MainWindow : Window
 
     private async void RegenSln_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedProject is null) return;
+        if (_selectedProject is null || _isBuildRunning || _buildService.IsBusy) return;
         await RunManagedBuildAsync(() => _buildService.RegenerateProjectFilesAsync(_selectedProject));
     }
 
     private async void OpenIde_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedProject is null) return;
-        var sln = Path.Combine(_selectedProject.ProjectDir, $"{_selectedProject.Name}.sln");
-        var slnx = Path.Combine(_selectedProject.ProjectDir, $"{_selectedProject.Name}.slnx");
-        var target = File.Exists(sln) ? sln : (File.Exists(slnx) ? slnx : null);
+        if (_selectedProject is null || _isBuildRunning || _buildService.IsBusy) return;
+        var target = ProjectDiscoveryService.FindSolutionPath(_selectedProject.ProjectDir, _selectedProject.Name);
 
         if (target is null)
         {
             bool ok = false;
             await RunManagedBuildAsync(async () => ok = await _buildService.RegenerateProjectFilesAsync(_selectedProject));
             if (!ok) return;
-            target = File.Exists(sln) ? sln : (File.Exists(slnx) ? slnx : null);
+            target = ProjectDiscoveryService.FindSolutionPath(_selectedProject.ProjectDir, _selectedProject.Name);
         }
 
         if (target is not null)
@@ -707,7 +709,7 @@ public partial class MainWindow : Window
 
     private async void PackageWin64_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedProject is null) return;
+        if (_selectedProject is null || _isBuildRunning || _buildService.IsBusy) return;
         var dlg = new OpenFolderDialog
         {
             Title = $"Select output folder for packaged '{_selectedProject.Name}' (Win64 Development)"
@@ -786,8 +788,9 @@ public partial class MainWindow : Window
     {
         if (_selectedProject is not null)
         {
-            System.Windows.Clipboard.SetText(_selectedProject.UProjectPath);
-            ConsoleStatusText.Text = "Copied .uproject path to clipboard";
+            ConsoleStatusText.Text = TryCopyToClipboard(_selectedProject.UProjectPath)
+                ? "Copied .uproject path to clipboard"
+                : "Clipboard busy — try again";
         }
     }
 
@@ -862,8 +865,37 @@ public partial class MainWindow : Window
         var text = new TextRange(ConsoleBox.Document.ContentStart, ConsoleBox.Document.ContentEnd).Text;
         if (!string.IsNullOrEmpty(text))
         {
-            System.Windows.Clipboard.SetText(text);
-            ConsoleStatusText.Text = "Copied console log to clipboard";
+            ConsoleStatusText.Text = TryCopyToClipboard(text)
+                ? "Copied console log to clipboard"
+                : "Clipboard busy — try again";
+        }
+    }
+
+    private static bool TryCopyToClipboard(string text)
+    {
+        // WPF Clipboard.SetText flushes OLE clipboard immediately and throws CLIPBRD_E_CANT_OPEN
+        // when another app (Clipboard History, remote desktop, IDE) momentarily locks the clipboard.
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                System.Windows.Clipboard.SetDataObject(text, copy: true);
+                return true;
+            }
+            catch (ExternalException)
+            {
+                Thread.Sleep(25);
+            }
+        }
+
+        try
+        {
+            System.Windows.Clipboard.SetDataObject(text, copy: false);
+            return true;
+        }
+        catch (ExternalException)
+        {
+            return false;
         }
     }
 

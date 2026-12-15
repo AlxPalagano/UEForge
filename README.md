@@ -19,7 +19,7 @@
 - **Full Developer Action Set:**
   - **Build & Run** / **Launch Only**
   - **Build Editor** (incremental UBT compile)
-  - **Clean Rebuild** (recursively clears project & source-compiled plugin `Binaries`/`Intermediate` while preserving precompiled `bUsePrecompiled` plugins, regenerates `.sln`, full compile)
+  - **Clean Rebuild** (recursively clears project & source-compiled plugin `Binaries`/`Intermediate` while preserving `Binaries/ThirdParty` and precompiled `bUsePrecompiled` plugins, regenerates `.sln`, full compile)
   - **Regen `.sln`** & **Open in IDE**
   - **Package Win64** (`RunUAT BuildCookRun`)
   - **Open Folder** & **Latest Log** (`Saved/Logs/<Project>.log`)

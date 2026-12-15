@@ -1068,7 +1068,7 @@ public static class ProjectDiscoveryService
             var match = cmdLines.FirstOrDefault(c =>
                 c.CmdLine.Contains(proj.UProjectPath, StringComparison.OrdinalIgnoreCase) ||
                 c.CmdLine.Contains(normalizedForward, StringComparison.OrdinalIgnoreCase) ||
-                CommandLineContainsProjectFile(c.CmdLine, $"{proj.Name}.uproject"));
+                CommandLineContainsBareProjectFile(c.CmdLine, $"{proj.Name}.uproject"));
 
             if (match.Pid > 0)
             {
@@ -1083,12 +1083,16 @@ public static class ProjectDiscoveryService
         }
     }
 
-    private static bool CommandLineContainsProjectFile(string cmdLine, string fileName)
+    /// <summary>
+    /// Matches a bare <c>ProjectName.uproject</c> argument (no directory prefix) so sibling projects
+    /// that share the same .uproject filename in different directories do not cross-match.
+    /// </summary>
+    private static bool CommandLineContainsBareProjectFile(string cmdLine, string fileName)
     {
         int idx = 0;
         while ((idx = cmdLine.IndexOf(fileName, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
         {
-            bool validLeft = idx == 0 || cmdLine[idx - 1] is '\\' or '/' or '"' or ' ';
+            bool validLeft = idx == 0 || cmdLine[idx - 1] is '"' or ' ';
             int after = idx + fileName.Length;
             bool validRight = after == cmdLine.Length || cmdLine[after] is '"' or ' ';
             if (validLeft && validRight)
