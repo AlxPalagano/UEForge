@@ -282,6 +282,11 @@ public partial class MainWindow : Window
             PrimaryRunTitle.Text = "Select Engine Below";
             PrimaryRunSub.Text = $"Engine '{p.EngineAssociation}' not detected";
         }
+        else if (p.IsEditorRunning && p.IsCpp && p.BuildStatus == ProjectBuildStatus.BuildNeeded)
+        {
+            PrimaryRunTitle.Text = "\u25B6  Close Editor, Build & Run";
+            PrimaryRunSub.Text = $"Source changed \u2014 closes PID {p.RunningEditorPid}, compiles {p.EditorTarget}, reopens";
+        }
         else if (p.IsEditorRunning)
         {
             PrimaryRunTitle.Text = "\u2197  Focus Running Editor";
@@ -357,47 +362,107 @@ public partial class MainWindow : Window
     // Build & Launch Workflows
     // =========================================================================
 
+    /// <summary>
+    /// Before a C++ build: UnrealBuildTool refuses to build ANY editor target of an engine while an editor of that
+    /// engine runs with Live Coding (exit code 6, "Unable to build while Live Coding is active"), and a running editor
+    /// of this project also locks its DLLs. So look at every editor process of the engine, not only this project's,
+    /// and offer to close them all, like SFBGameTools.bat does.
+    /// </summary>
     private async Task<bool> ConfirmIfEditorRunningForBuildAsync(UnrealProject project)
     {
         await ProjectDiscoveryService.RefreshRunningEditorsAsync(new[] { project });
-        if (!project.IsEditorRunning) return true;
+        var engine = project.EffectiveEngine;
+        if (engine is null) return true;
+
+        var blockers = await ProjectDiscoveryService.GetEngineEditorProcessesAsync(engine);
+        bool lockHeld = ProjectDiscoveryService.IsLiveCodingLockHeld(engine);
+        if (blockers.Count == 0 && !lockHeld) return true;
+
+        var list = blockers.Count > 0
+            ? string.Join("\n", blockers.Select(b => "  \u2022 " + b.Label))
+            : "  \u2022 (Live Coding lock held by a process Forge cannot see)";
 
         var result = System.Windows.MessageBox.Show(
-            $"Unreal Editor is currently running for '{project.Name}' (PID {project.RunningEditorPid}).\n\n" +
-            "Close that Editor cleanly before building?\n\n" +
-            "  \u2022 Yes = Close Editor and build\n" +
-            "  \u2022 No = Build anyway (may fail if DLLs are locked)\n" +
+            $"Unreal Engine {engine.DisplayName} is in use:\n\n{list}\n\n" +
+            "Unreal cannot build any project of this engine while one of its editors is open with Live Coding, " +
+            "and an open editor of this project locks its DLLs.\n\n" +
+            "Close them before building? Unreal asks you to save unsaved work first.\n\n" +
+            "  \u2022 Yes = Close and build\n" +
+            "  \u2022 No = Build anyway (likely to fail)\n" +
             "  \u2022 Cancel = Abort",
             "Unreal Editor Running",
             MessageBoxButton.YesNoCancel,
             MessageBoxImage.Warning);
 
         if (result == MessageBoxResult.Cancel) return false;
-        if (result == MessageBoxResult.Yes && project.RunningEditorPid is int pid)
+        if (result == MessageBoxResult.No) return true;
+
+        // Editors first (they own LiveCodingConsole), then whatever is left.
+        foreach (var b in blockers.OrderByDescending(b => b.IsEditorWindow))
         {
-            await CloseEditorProcessAsync(pid, project.Name);
-            await ProjectDiscoveryService.RefreshRunningEditorsAsync(new[] { project });
+            if (!await CloseEditorProcessAsync(b.Pid, b.Label))
+            {
+                AppendConsoleLine(new BuildLogEntry("Build cancelled: an Unreal process is still open.", LogSeverity.Warning));
+                return false;
+            }
         }
+
+        // LiveCodingConsole can outlive the editor for a moment; wait for the lock to go.
+        for (int i = 0; i < 20 && ProjectDiscoveryService.IsLiveCodingLockHeld(engine); i++)
+            await Task.Delay(500);
+        if (ProjectDiscoveryService.IsLiveCodingLockHeld(engine))
+        {
+            AppendConsoleLine(new BuildLogEntry(
+                "Live Coding is still active for this engine. Close every Unreal Editor of this engine, then build again.",
+                LogSeverity.Warning));
+        }
+
+        await ProjectDiscoveryService.RefreshRunningEditorsAsync(new[] { project });
+        await PollRunningEditorsAsync();
         return true;
     }
 
-    private async Task CloseEditorProcessAsync(int pid, string projectName)
+    /// <summary>
+    /// Asks an Unreal process to close and waits for it (the editor may be showing a save prompt). Only kills it when
+    /// the user agrees. Returns false when the process is still running.
+    /// </summary>
+    private async Task<bool> CloseEditorProcessAsync(int pid, string label)
     {
-        try
+        Process proc;
+        try { proc = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return true; } // already gone
+
+        using (proc)
         {
-            var proc = Process.GetProcessById(pid);
-            AppendConsoleLine(new BuildLogEntry($"Closing Unreal Editor for {projectName} (PID {pid})...", LogSeverity.Warning));
-            proc.CloseMainWindow();
-            if (!await Task.Run(() => proc.WaitForExit(6000)))
+            try
             {
+                AppendConsoleLine(new BuildLogEntry($"Closing {label}...", LogSeverity.Warning));
+                bool asked = proc.CloseMainWindow();
+                if (await Task.Run(() => proc.WaitForExit(asked ? 30000 : 3000)))
+                {
+                    AppendConsoleLine(new BuildLogEntry("Closed.", LogSeverity.Info));
+                    return true;
+                }
+
+                var force = System.Windows.MessageBox.Show(
+                    $"{label} did not close (it may be waiting on a save prompt).\n\n" +
+                    "Force it closed? Unsaved changes in it will be lost.\n\n" +
+                    "  \u2022 Yes = Force close\n  \u2022 No = Leave it open and cancel the build",
+                    "Unreal Editor Still Open",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                if (force != MessageBoxResult.Yes) return false;
+
                 proc.Kill(entireProcessTree: true);
-                await Task.Run(() => proc.WaitForExit(3000));
+                await Task.Run(() => proc.WaitForExit(5000));
+                AppendConsoleLine(new BuildLogEntry("Force closed.", LogSeverity.Info));
+                return proc.HasExited;
             }
-            AppendConsoleLine(new BuildLogEntry("Unreal Editor closed.", LogSeverity.Info));
-        }
-        catch (Exception ex)
-        {
-            AppendConsoleLine(new BuildLogEntry($"Could not close Editor PID {pid}: {ex.Message}", LogSeverity.Warning));
+            catch (Exception ex)
+            {
+                AppendConsoleLine(new BuildLogEntry($"Could not close PID {pid}: {ex.Message}", LogSeverity.Warning));
+                try { return proc.HasExited; } catch { return false; }
+            }
         }
     }
 
@@ -502,7 +567,14 @@ public partial class MainWindow : Window
         try
         {
             await ProjectDiscoveryService.RefreshRunningEditorsAsync(new[] { project });
-            if (project.IsEditorRunning && project.RunningEditorPid is int runningPid)
+            var freshStatus = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
+            ProjectDiscoveryService.ApplyBuildStatus(project, freshStatus);
+            UpdateInspectorUI();
+            bool needsBuild = project.IsCpp && project.BuildStatus != ProjectBuildStatus.UpToDate;
+
+            // Running and nothing to compile: just bring it forward. Running but stale: fall through to the
+            // build, whose guard offers to close the editor first.
+            if (!needsBuild && project.IsEditorRunning && project.RunningEditorPid is int runningPid)
             {
                 bool focused = NativeWindowTheme.TryBringProcessWindowToFront(runningPid);
                 AppendConsoleLine(new BuildLogEntry(
@@ -515,11 +587,7 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var freshStatus = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
-            ProjectDiscoveryService.ApplyBuildStatus(project, freshStatus);
-            UpdateInspectorUI();
-
-            if (!project.IsCpp || project.BuildStatus == ProjectBuildStatus.UpToDate)
+            if (!needsBuild)
             {
                 LaunchAndMonitorEditor(project);
                 return;

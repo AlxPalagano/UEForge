@@ -27,6 +27,7 @@ public sealed class BuildService
     private readonly object _errorLock = new();
     private readonly List<string> _capturedErrors = new();
     private readonly List<string> _missingLibPaths = new();
+    private bool _liveCodingBlocked;
 
     private Process? _activeProcess;
     private CancellationTokenSource? _operationCts;
@@ -77,6 +78,7 @@ public sealed class BuildService
         {
             _capturedErrors.Clear();
             _missingLibPaths.Clear();
+            _liveCodingBlocked = false;
         }
     }
 
@@ -228,7 +230,7 @@ public sealed class BuildService
 
         var code = await RunProcessAsync(
             buildBat,
-            $"{project.EditorTarget} Win64 Development -Project=\"{project.UProjectPath}\" -WaitMutex",
+            $"{project.EditorTarget} Win64 Development -Project=\"{project.UProjectPath}\" -WaitMutex -NoHotReload",
             project.ProjectDir);
 
         var status = await Task.Run(() => ProjectDiscoveryService.ComputeBuildStatus(project));
@@ -484,6 +486,11 @@ public sealed class BuildService
         }
 
         var lower = line.ToLowerInvariant();
+        if (lower.Contains("unable to build while live coding is active"))
+        {
+            lock (_errorLock) _liveCodingBlocked = true;
+        }
+
         if (isErrorStream || lower.StartsWith("error:") || lower.StartsWith("error executing ") ||
             lower.Contains(" error:") || lower.Contains(": error:") ||
             lower.Contains("error c") || lower.Contains("error cs") || lower.Contains("error lnk") ||
@@ -538,6 +545,14 @@ public sealed class BuildService
             missingLibs = _missingLibPaths.ToList();
         }
 
+        bool liveCoding;
+        lock (_errorLock) liveCoding = _liveCodingBlocked;
+        if (liveCoding)
+        {
+            Emit("Hint: an Unreal Editor of this engine is open with Live Coding (it can be another project, or one opened from the Project Browser). " +
+                 "Close every editor of this engine, or press Ctrl+Alt+F11 in it to compile with Live Coding, then build again.", LogSeverity.Warning);
+        }
+
         if (errors.Count == 0 && missingLibs.Count == 0)
             return;
 
@@ -558,6 +573,8 @@ public sealed class BuildService
     {
         lock (_errorLock)
         {
+            if (_liveCodingBlocked)
+                return $"{prefix}: an Unreal Editor of this engine is open (Live Coding)";
             if (_missingLibPaths.Count > 0)
             {
                 var firstLib = Path.GetFileName(_missingLibPaths[0]);

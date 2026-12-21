@@ -16,6 +16,7 @@
 - **Multi-Drive Engine Detection:** Automatically detects installed Unreal Engine builds across Windows Registry, Epic Games Launcher (`LauncherInstalled.dat`), and common install paths on `C:`–`G:`, plus custom/source engine builds.
 - **Smart Build & Run (1-Click):** Checks root `Source/` and all enabled C++ plugins recursively at any nesting depth (including `Plugins/GameFeatures/*`), validates per-plugin `Binaries/Win64` DLLs, Engine `BuildId` compatibility, and Live Coding patch DLLs. Launches `UnrealEditor.exe` immediately when binaries are up-to-date (or for Blueprint-only projects), and runs an incremental UBT build first whenever C++ or plugin code changed.
 - **Per-Project Running Editor Guard:** Detects whether `UnrealEditor.exe` is running *for that specific `.uproject`*, displays a live **Running** badge with a **Close Editor** button, and prompts cleanly before C++ rebuilds so DLLs aren't locked.
+- **Engine-Wide Live Coding Guard:** Before any C++ build, checks every `UnrealEditor.exe` / `UnrealEditor-Cmd.exe` / `LiveCodingConsole.exe` started from the same engine (any project, or the Project Browser) plus the engine's Live Coding lock, which otherwise makes UBT fail with *"Unable to build while Live Coding is active"*. Offers to close them (waiting on save prompts, force-closing only if you agree), then builds. **Build & Run** on a running but out-of-date project now closes, rebuilds and reopens it.
 - **Full Developer Action Set:**
   - **Build & Run** / **Launch Only**
   - **Build Editor** (incremental UBT compile)

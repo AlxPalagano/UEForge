@@ -8,6 +8,26 @@ namespace UELauncher.Services;
 
 public sealed record BuildStatusResult(ProjectBuildStatus Status, string Detail);
 
+public sealed record EngineProcessInfo(int Pid, string Name, string CommandLine)
+{
+    /// <summary>The .uproject the process has open, or a short label when it has none.</summary>
+    public string Label
+    {
+        get
+        {
+            var m = Regex.Match(CommandLine, "([^\"\\s\\\\/]+)\\.uproject", RegexOptions.IgnoreCase);
+            var what = m.Success
+                ? m.Groups[1].Value
+                : Name.StartsWith("LiveCodingConsole", StringComparison.OrdinalIgnoreCase)
+                    ? "Live Coding helper"
+                    : "no project / Project Browser";
+            return $"{Name} (PID {Pid}): {what}";
+        }
+    }
+
+    public bool IsEditorWindow => Name.Equals("UnrealEditor.exe", StringComparison.OrdinalIgnoreCase);
+}
+
 public static class ProjectDiscoveryService
 {
     private static readonly HashSet<string> SkipDirNames = new(StringComparer.OrdinalIgnoreCase)
@@ -1012,6 +1032,75 @@ public static class ProjectDiscoveryService
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Name of the global mutex Unreal Editor holds while Live Coding is enabled. UnrealBuildTool refuses to build
+    /// any editor target of that engine while the mutex exists ("Unable to build while Live Coding is active").
+    /// </summary>
+    public static string LiveCodingMutexName(EngineInstall engine) =>
+        "Global\\LiveCoding_" + Path.GetFullPath(engine.EditorExePath).Replace(':', '+').Replace('\\', '+').Replace('/', '+');
+
+    public static bool IsLiveCodingLockHeld(EngineInstall engine)
+    {
+        try
+        {
+            if (Mutex.TryOpenExisting(LiveCodingMutexName(engine), out var m))
+            {
+                m.Dispose();
+                return true;
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // The mutex exists but belongs to another session or user: still blocks UBT.
+            return true;
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
+    /// Lists every UnrealEditor.exe / UnrealEditor-Cmd.exe / LiveCodingConsole.exe process started from this
+    /// engine's install, whatever project it has open. UBT blocks builds of ANY project on the same engine while
+    /// one of them runs with Live Coding, so the build guard must look at all of them, not only the selected project.
+    /// </summary>
+    public static async Task<List<EngineProcessInfo>> GetEngineEditorProcessesAsync(EngineInstall engine)
+    {
+        var result = new List<EngineProcessInfo>();
+        string[] names = { "UnrealEditor", "UnrealEditor-Cmd", "LiveCodingConsole" };
+        if (!names.Any(n => Process.GetProcessesByName(n).Any()))
+            return result;
+
+        var engineBin = Path.GetFullPath(Path.Combine(engine.RootPath, "Engine")).TrimEnd('\\') + "\\";
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = "-NoProfile -NonInteractive -Command \"Get-CimInstance Win32_Process -Filter \\\"Name='UnrealEditor.exe' OR Name='UnrealEditor-Cmd.exe' OR Name='LiveCodingConsole.exe'\\\" | ForEach-Object { \\\"$($_.ProcessId)|$($_.Name)|$($_.ExecutablePath)|$($_.CommandLine)\\\" }\"",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null) return result;
+            var output = await proc.StandardOutput.ReadToEndAsync();
+            await proc.WaitForExitAsync();
+            foreach (var raw in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var parts = raw.Trim().Split('|', 4);
+                if (parts.Length < 3 || !int.TryParse(parts[0], out int pid)) continue;
+                var exe = parts[2];
+                // Unknown path (access denied): keep it, a wrong guess only costs a prompt.
+                bool sameEngine = string.IsNullOrWhiteSpace(exe) ||
+                                  exe.StartsWith(engineBin, StringComparison.OrdinalIgnoreCase);
+                if (!sameEngine) continue;
+                result.Add(new EngineProcessInfo(pid, parts[1], parts.Length > 3 ? parts[3] : ""));
+            }
+        }
+        catch { }
+        return result;
     }
 
     /// <summary>
